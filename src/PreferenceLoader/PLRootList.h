@@ -17,6 +17,7 @@ static NSString *const kPLIconPrefix = @"xyz.skitty.preferenceloader.icon.";
 extern "C" {
 #endif
 
+void PLSettings27HookEarly(void);
 void PLSettings27Start(void);
 UIViewController *PLSettings27PaneForPush(UINavigationController *navigation);
 NSArray<NSString *> *PLTweakTitles(void);

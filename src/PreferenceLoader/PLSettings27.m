@@ -2,8 +2,10 @@
 #import "PLRootList.h"
 #import "PLSwiftMeta.h"
 #import <UIKit/UIKit.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 #import <ptrauth.h>
+#import <substrate.h>
 
 typedef struct {
     const void *state, *optionalSnapshot, *snapshot, *section, *item;
@@ -19,6 +21,7 @@ typedef struct {
 static PLSettings27Layout layout;
 static id sidebarState;
 static BOOL updating;
+static BOOL hookedMutations;
 
 static const void *PLSettings27Type(NSString *module, NSString *name, char kind) {
     NSString *mangled = [NSString stringWithFormat:@"%lu%@%lu%@%c", (unsigned long)module.length,
@@ -273,6 +276,64 @@ static void PLSettings27Inject(CFRunLoopObserverRef observer, CFRunLoopActivity 
     }
 }
 
+// The list builds its snapshot lazily: when the cache is empty, its getter builds one, stores it
+// through ObservationRegistrar.withMutation(of:keyPath:_:) and returns what the cache holds after
+// that store. Adding the section right after the store therefore puts it into the snapshot the
+// list renders, inside the mutation SwiftUI is told about. A change to the cache at any other
+// moment stays invisible until something else makes the list read it again, which on 27.0.1 may
+// never happen (the runloop observer below lost that race on a slow device).
+//
+// withMutation<Subject: Observable, Member, T>(of:keyPath:_:) is generic and rethrows: the subject
+// by address, the key path, the closure as function and context, T's metadata and the subject's
+// Observable witness table (Subject and Member come from the key path); the registrar in the self
+// register (x20, which clang calls swift_context), the result's address in the indirect-result
+// register and the error register.
+#define PL_SWIFTCALL __attribute__((swiftcall))
+typedef PL_SWIFTCALL void (*PLWithMutationFn)(
+    __attribute__((swift_indirect_result)) void *result, const void *subject, const void *keyPath,
+    const void *mutation, const void *context, const void *resultType, const void *witness,
+    __attribute__((swift_context)) void *registrar, __attribute__((swift_error_result)) void **error);
+
+static PLWithMutationFn PLOriginalWithMutation;
+static BOOL layoutTried, layoutResolved;
+
+static BOOL PLSettings27EnsureLayout(void) {
+    if (!layoutTried) {
+        layoutTried = YES;
+        layoutResolved = PLSettings27ResolveLayout();
+    }
+    return layoutResolved;
+}
+
+static PL_SWIFTCALL void PLWithMutation(
+    __attribute__((swift_indirect_result)) void *result, const void *subject, const void *keyPath,
+    const void *mutation, const void *context, const void *resultType, const void *witness,
+    __attribute__((swift_context)) void *registrar, __attribute__((swift_error_result)) void **error) {
+    PLOriginalWithMutation(result, subject, keyPath, mutation, context, resultType, witness,
+                           registrar, error);
+    if (*error || updating || !NSThread.isMainThread || !PLSettings27EnsureLayout()) return;
+    id object = *(__unsafe_unretained id const *)subject;
+    if (!object || object_getClass(object) != (Class)layout.state) return;
+    if (sidebarState != object) {
+        [sidebarState release];
+        sidebarState = [object retain];
+    }
+    updating = YES;
+    @try {
+        PLSettings27Update();
+    } @finally {
+        updating = NO;
+    }
+}
+
+static BOOL PLSettings27HookMutations(void) {
+    void *symbol = dlsym(RTLD_DEFAULT, "$s11Observation0A9RegistrarV12withMutation2of7keyPath_q0_x_"
+                                       "s03KeyG0Cyxq_Gq0_yKXEtKAA10ObservableRzr1_lF");
+    if (!symbol) return NO;
+    MSHookFunction(symbol, (void *)PLWithMutation, (void **)&PLOriginalWithMutation);
+    return PLOriginalWithMutation != NULL;
+}
+
 static UICollectionView *PLFindCollectionView(UIView *view) {
     if ([view isKindOfClass:UICollectionView.class]) return (UICollectionView *)view;
     for (UIView *subview in view.subviews) {
@@ -307,8 +368,19 @@ UIImage *PLPreparedRootListIcon(NSString *identifier) {
     NSMutableDictionary *icons = PLPreparedIcons();
     @synchronized(icons) {
         id image = icons[identifier];
-        return image == NSNull.null ? nil : image;
+        if (image) return image == NSNull.null ? nil : image;
     }
+    // Rows can now be shown before the icons are prepared in the background: load this one here.
+    for (NSDictionary *entry in PLRootListPreferenceEntries()) {
+        if (![entry[@"identifier"] isEqual:identifier]) continue;
+        UIImage *image = PLIconForEntry(entry);
+        image = [image imageByPreparingForDisplay] ?: image;
+        @synchronized(icons) {
+            icons[identifier] = image ?: (id)NSNull.null;
+        }
+        return image;
+    }
+    return nil;
 }
 
 void PLPrepareRootListIcons(void (^completion)(void)) {
@@ -328,8 +400,18 @@ void PLPrepareRootListIcons(void (^completion)(void)) {
     });
 }
 
+// Called from the constructor, before Settings builds its first snapshot. The layout is resolved
+// on the first mutation, when SettingsApp's types are certain to be loaded.
+void PLSettings27HookEarly(void) {
+    hookedMutations = PLSettings27HookMutations();
+}
+
 void PLSettings27Start(void) {
-    if (!PLSettings27ResolveLayout()) {
+    if (!PLSettings27EnsureLayout()) {
+        return;
+    }
+    if (hookedMutations) {
+        PLPrepareRootListIcons(^{});
         return;
     }
     PLPrepareRootListIcons(^{

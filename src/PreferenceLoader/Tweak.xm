@@ -435,6 +435,7 @@ static char kPLBitmapImageKey;
 	               targetRootClass ? class_getName(targetRootClass) : "(none)"]);
 	if (objc_getClass("_TtC11SettingsApp24SettingsSidebarListState")) {
 		%init(iOS27);
+		PLSettings27HookEarly();
 		dispatch_async(dispatch_get_main_queue(), ^{
 			PLSettings27Start();
 		});
