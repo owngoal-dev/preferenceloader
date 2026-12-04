@@ -346,6 +346,44 @@ static BOOL PLIsSwiftUIObject(id object) {
 %end
 /* }}} */
 
+/* {{{ Settings URLs that name an entry
+   The scene delegate receives a URL at launch through the connection options, and later through
+   openURLContexts. A URL that names an entry is kept back from Settings, whose routes would only
+   discard it, and the entry is opened: at once if Settings' navigation is on screen, or else when
+   it first appears. */
+%group Settings27URL
+
+%hook PLSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+	%orig;
+	for (UIOpenURLContext *context in options.URLContexts) PLSettings27TakeURL(context.URL);
+	if (PLSettings27HasTakenURL()) PLSettings27OpenTakenURL(PLSettings27Navigation());
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+	NSMutableSet<UIOpenURLContext *> *rest = [NSMutableSet set];
+	for (UIOpenURLContext *context in contexts) {
+		if (!PLSettings27TakeURL(context.URL)) [rest addObject:context];
+	}
+	if (rest.count) %orig(scene, rest);
+	if (PLSettings27HasTakenURL()) PLSettings27OpenTakenURL(PLSettings27Navigation());
+}
+
+%end
+
+%hook UINavigationController
+
+- (void)viewDidAppear:(BOOL)animated {
+	%orig;
+	if (PLSettings27HasTakenURL() && self == PLSettings27Navigation()) PLSettings27OpenTakenURL(self);
+}
+
+%end
+
+%end
+/* }}} */
+
 %group iOS27
 
 @interface IFConcreteImage : NSObject
@@ -436,6 +474,10 @@ static char kPLBitmapImageKey;
 	if (objc_getClass("_TtC11SettingsApp24SettingsSidebarListState")) {
 		%init(iOS27);
 		PLSettings27HookEarly();
+		Class sceneDelegate = objc_getClass("SwiftUI.AppSceneDelegate");
+		if (sceneDelegate) {
+			%init(Settings27URL, PLSceneDelegate = sceneDelegate);
+		}
 		dispatch_async(dispatch_get_main_queue(), ^{
 			PLSettings27Start();
 		});

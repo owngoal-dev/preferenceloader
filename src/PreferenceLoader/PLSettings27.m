@@ -355,6 +355,126 @@ UIViewController *PLSettings27PaneForPush(UINavigationController *navigation) {
     return PLRootListPaneForEntry(entries[selected.firstObject.item]);
 }
 
+// --- opening an entry from a Settings URL ---------------------------------------------------------
+//
+// Before iOS 18, prefs:root=<entry>&path=<page>/<page> (also App-prefs:) opened an entry the way
+// Settings opens its own panes: the root list found the entry by its identifier, pushed its
+// controller, and handed the controller the URL's parameters through -handleURL:withCompletion:,
+// which leads on to the pages named by path. Tweaks use it to bring the user back to their pane,
+// after a respring for instance.
+//
+// Settings on iOS 27 routes a URL through its own route types (SettingsApp.SettingsURLRoute):
+// URLs are rewritten to settings-navigation://<host>, and the host must name one of Settings' own
+// sidebar items. LegacyPrefPaneURLRoute, the route that once served bundles, returns nothing. A URL
+// naming one of our entries therefore ends at the root list. So such a URL is taken here instead:
+// the stack is taken back to the root list, the entry's pane -- the same one a tap on its row
+// shows -- is put on top of it, and the pane then receives the parameters as it did before.
+//
+// It happens at one of two moments, both events rather than waits: when the URL arrives, if
+// Settings' navigation stack exists, or else when that stack first appears (a URL that launches
+// Settings comes with the scene's connection, before there is any interface).
+
+// The PSController methods a pane receives a URL's parameters through.
+@protocol PLURLHandling
+@optional
+- (void)handleURL:(NSDictionary *)parameters;
+- (void)handleURL:(NSDictionary *)parameters withCompletion:(void (^)(void))completion;
+@end
+
+static NSDictionary *pendingRecord;
+static NSDictionary<NSString *, NSString *> *pendingParameters;
+
+// The URL's parameters as Settings handed them to a pane: "root=General&path=About" gives root and
+// path; a first component without "=" is the root (App-prefs:General). Nil for another scheme.
+static NSDictionary<NSString *, NSString *> *PLSettings27URLParameters(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"prefs"] && ![scheme isEqualToString:@"app-prefs"]) return nil;
+    NSMutableDictionary<NSString *, NSString *> *parameters = [NSMutableDictionary dictionary];
+    for (NSString *component in [url.resourceSpecifier componentsSeparatedByString:@"&"]) {
+        NSRange equals = [component rangeOfString:@"="];
+        if (equals.location == NSNotFound) {
+            if (component.length && !parameters[@"root"])
+                parameters[@"root"] = component.stringByRemovingPercentEncoding ?: component;
+            continue;
+        }
+        NSString *key = [component substringToIndex:equals.location];
+        NSString *value = [component substringFromIndex:NSMaxRange(equals)];
+        if (key.length) parameters[key] = value.stringByRemovingPercentEncoding ?: value;
+    }
+    return parameters[@"root"].length ? parameters : nil;
+}
+
+// The entry a URL names, by the entry's identifier as the specifier injection gave it (its label)
+// or by the name of its plist.
+static NSDictionary *PLSettings27EntryForURL(NSURL *url, NSDictionary<NSString *, NSString *> **parameters) {
+    NSDictionary<NSString *, NSString *> *found = PLSettings27URLParameters(url);
+    NSString *root = found[@"root"];
+    if (!root) return nil;
+    for (NSDictionary *entry in PLRootListPreferenceEntries()) {
+        if ([entry[@"label"] isEqual:root] || [entry[@"name"] isEqual:root]) {
+            if (parameters) *parameters = found;
+            return entry;
+        }
+    }
+    return nil;
+}
+
+BOOL PLSettings27TakeURL(NSURL *url) {
+    NSDictionary<NSString *, NSString *> *parameters = nil;
+    NSDictionary *entry = PLSettings27EntryForURL(url, &parameters);
+    if (!entry) return NO;
+    PLRootListNote([NSString stringWithFormat:@"[url] %@ names %@", url, entry[@"label"]]);
+    [pendingRecord release];
+    pendingRecord = [entry retain];
+    [pendingParameters release];
+    pendingParameters = [parameters copy];
+    return YES;
+}
+
+// Settings' navigation stack, from the key window down.
+UINavigationController *PLSettings27Navigation(void) {
+    UIWindow *key = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow) key = window;
+    }
+    for (UIViewController *controller = key.rootViewController; controller;
+         controller = controller.childViewControllers.firstObject) {
+        if ([controller isKindOfClass:UINavigationController.class]) return (UINavigationController *)controller;
+    }
+    return nil;
+}
+
+void PLSettings27OpenTakenURL(UINavigationController *navigation) {
+    // Not yet on screen (a URL that launches Settings): kept for the stack's first appearance.
+    if (!navigation.viewIfLoaded.window) return;
+    NSDictionary *entry = [pendingRecord autorelease];
+    NSDictionary<NSString *, NSString *> *parameters = [pendingParameters autorelease];
+    pendingRecord = nil;
+    pendingParameters = nil;
+    if (!entry || !navigation) return;
+    UIViewController *pane = PLRootListPaneForEntry(entry);
+    if (!pane) return;
+    // Pushed from outside Settings' own navigation, a controller is wrapped as a foreign entry, and
+    // a page pushed from inside such a wrapper lands on Settings' blank error page. Setting the
+    // stack keeps the pane a plain member of it.
+    if (navigation.viewControllers.count > 1) [navigation popToRootViewControllerAnimated:NO];
+    if ([pane respondsToSelector:@selector(setRootController:)])
+        [pane performSelector:@selector(setRootController:) withObject:navigation];
+    [navigation setViewControllers:[navigation.viewControllers arrayByAddingObject:pane] animated:NO];
+    PLRootListNote([NSString stringWithFormat:@"[url] opened %@ with %@", entry[@"label"], parameters]);
+    if ([pane respondsToSelector:@selector(handleURL:withCompletion:)]) {
+        [(id<PLURLHandling>)pane handleURL:parameters withCompletion:nil];
+    } else if ([pane respondsToSelector:@selector(handleURL:)]) {
+        [(id<PLURLHandling>)pane handleURL:parameters];
+    }
+}
+
+BOOL PLSettings27HasTakenURL(void) {
+    return pendingRecord != nil;
+}
+
 static NSMutableDictionary *PLPreparedIcons(void) {
     static NSMutableDictionary *icons;
     static dispatch_once_t once;

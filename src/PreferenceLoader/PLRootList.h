@@ -20,6 +20,13 @@ extern "C" {
 void PLSettings27HookEarly(void);
 void PLSettings27Start(void);
 UIViewController *PLSettings27PaneForPush(UINavigationController *navigation);
+// Settings URLs that name an entry (prefs:root=<entry>&path=..., App-prefs:...). TakeURL keeps
+// the entry a URL names and answers whether there is one; OpenTakenURL opens it on the given stack,
+// once that stack is on screen, and hands the pane the URL's parameters. See PLSettings27.m.
+BOOL PLSettings27TakeURL(NSURL *url);
+BOOL PLSettings27HasTakenURL(void);
+void PLSettings27OpenTakenURL(UINavigationController *navigation);
+UINavigationController *PLSettings27Navigation(void);
 NSArray<NSString *> *PLTweakTitles(void);
 NSArray<NSDictionary *> *PLRootListPreferenceEntries(void);
 UIViewController *PLRootListPaneForEntry(NSDictionary *record);
