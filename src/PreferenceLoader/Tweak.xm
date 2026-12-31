@@ -357,14 +357,14 @@ static BOOL PLIsSwiftUIObject(id object) {
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
 	%orig;
-	for (UIOpenURLContext *context in options.URLContexts) PLSettings27TakeURL(context.URL);
+	for (UIOpenURLContext *context in options.URLContexts) PLSettings27TakeURL(context.URL, YES);
 	if (PLSettings27HasTakenURL()) PLSettings27OpenTakenURL(PLSettings27Navigation());
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
 	NSMutableSet<UIOpenURLContext *> *rest = [NSMutableSet set];
 	for (UIOpenURLContext *context in contexts) {
-		if (!PLSettings27TakeURL(context.URL)) [rest addObject:context];
+		if (!PLSettings27TakeURL(context.URL, NO)) [rest addObject:context];
 	}
 	if (rest.count) %orig(scene, rest);
 	if (PLSettings27HasTakenURL()) PLSettings27OpenTakenURL(PLSettings27Navigation());
@@ -409,11 +409,43 @@ static char kPLBitmapImageKey;
 
 %end
 
+%hook UIViewController
+
+- (void)didMoveToParentViewController:(UIViewController *)parent {
+	%orig;
+	if (parent) PLSettings27FillDetailColumn();
+}
+
+%end
+
 %hook UINavigationController
 
+- (void)setDelegate:(id)delegate {
+	if (delegate && PLIsSwiftUIObject(self.delegate) && !PLIsSwiftUIObject(delegate)) {
+		PLRootListNote([NSString stringWithFormat:@"[iOS27] refused delegate %@ over %@",
+		                NSStringFromClass([delegate class]), NSStringFromClass([self.delegate class])]);
+		return;
+	}
+	%orig;
+}
+
+- (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated {
+	if (PLSettings27ShouldBlockNavBarHide(self, hidden)) {
+		hidden = NO;
+	}
+	%orig(hidden, animated);
+}
+
+- (void)setNavigationBarHidden:(BOOL)hidden {
+	if (PLSettings27ShouldBlockNavBarHide(self, hidden)) {
+		hidden = NO;
+	}
+	%orig(hidden);
+}
+
 - (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
-	UIViewController *pane = PLSettings27PaneForPush(self);
-	if (pane && ![self.viewControllers containsObject:pane]) {
+	UIViewController *pane = PLSettings27PaneForPush(self, controller);
+	if (pane) {
 		[(PSViewController *)pane setRootController:(id)self];
 		controller = pane;
 	}

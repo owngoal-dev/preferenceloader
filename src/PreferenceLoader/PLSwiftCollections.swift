@@ -50,3 +50,12 @@ public func PLSwiftDictionarySetValue(
     _openExistential(hashableType, do: openKey)
     return true
 }
+
+@_cdecl("PLSwiftOptionalMetadata")
+public func PLSwiftOptionalMetadata(_ wrappedMetadata: UnsafeRawPointer) -> UnsafeRawPointer {
+    let wrapped = unsafeBitCast(wrappedMetadata, to: Any.Type.self)
+    func makeOptional<T>(_: T.Type) -> UnsafeRawPointer {
+        unsafeBitCast(Optional<T>.self as Any.Type, to: UnsafeRawPointer.self)
+    }
+    return _openExistential(wrapped, do: makeOptional)
+}

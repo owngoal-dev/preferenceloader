@@ -82,6 +82,11 @@ enum {
 enum {
     kPLClassDescNumFields         = 36,
     kPLClassDescFieldVectorOffset = 40,   // in pointer-sized words from the metadata
+    // Trailing TargetTypeGenericContextDescriptorHeader (when IsGeneric, flags & 0x80, is set):
+    // InstantiationCache (+44), DefaultInstantiationPattern (+48), then Base:
+    // NumParams (+52), NumRequirements (+54), NumKeyArguments (+56), NumExtraArguments (+58).
+    kPLClassDescGenericNumParams  = 52,
+    kPLClassDescGenericNumKeyArgs = 56,
 };
 
 // A class's first word is its isa, a pointer; every other metadata kind puts a small integer
@@ -186,7 +191,12 @@ static size_t PLSymbolicMangledLength(const char *name) {
     return (size_t)(cursor - start);
 }
 
-const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
+BOOL PLSwiftTypeIsClass(const void *metadata) {
+    return PLIsClassMetadata(metadata);
+}
+
+static const void *PLSwiftTypeOfFieldInternal(const void *metadata, const char *name,
+                                              const void *const *explicitArgs) {
     if (!metadata || !name)
         return NULL;
     const void *descriptor = PLDescriptor(metadata);
@@ -195,8 +205,8 @@ const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
     uint32_t flags = *(const uint32_t *)descriptor;
     uint32_t kind = flags & 0x1f;
     BOOL isClass = PLIsClassMetadata(metadata);
-    // Class generic arguments need a descriptor-dependent offset, not metadata +a 2.
-    if (isClass ? (kind != 16 || (flags & 0x80)) : (kind != 17 && kind != 18))
+    // Class generic arguments need a descriptor-dependent offset unless the caller supplied them.
+    if (isClass ? (kind != 16 || ((flags & 0x80) && !explicitArgs)) : (kind != 17 && kind != 18))
         return NULL;
     const void *fd = PLFieldDescriptor(metadata);
     PLTypeByNameFn fn = PLTypeByNameResolver();
@@ -211,10 +221,32 @@ const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
         const char *mangled = PLRelative(slot, *(const int32_t *)slot, NO);
         if (!mangled)
             return NULL;
-        const void *const *arguments = isClass ? NULL : (const void *const *)metadata + 2;
+        const void *const *arguments =
+            explicitArgs ? explicitArgs : (isClass ? NULL : (const void *const *)metadata + 2);
         return fn(mangled, PLSymbolicMangledLength(mangled), descriptor, arguments);
     }
     return NULL;
+}
+
+const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
+    return PLSwiftTypeOfFieldInternal(metadata, name, NULL);
+}
+
+const void *PLSwiftTypeOfClassField(const void *metadata, const char *name,
+                                    const void *const *genericArgs, size_t genericArgCount) {
+    if (!PLIsClassMetadata(metadata)) return NULL;
+    const void *descriptor = PLDescriptor(metadata);
+    if (!descriptor) return NULL;
+    uint32_t flags = *(const uint32_t *)descriptor;
+    if ((flags & 0x80) != 0) {
+        uint16_t numParams =
+            *(const uint16_t *)((const uint8_t *)descriptor + kPLClassDescGenericNumParams);
+        uint16_t numKeyArgs =
+            *(const uint16_t *)((const uint8_t *)descriptor + kPLClassDescGenericNumKeyArgs);
+        if (!genericArgs || numParams != genericArgCount || numKeyArgs != genericArgCount)
+            return NULL;
+    }
+    return PLSwiftTypeOfFieldInternal(metadata, name, genericArgs);
 }
 
 int32_t PLSwiftStructOffsetOfField(const void *metadata, const char *name) {

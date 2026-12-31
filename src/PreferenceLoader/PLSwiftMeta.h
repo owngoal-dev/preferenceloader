@@ -19,6 +19,9 @@ extern "C" {
 const void *PLSwiftTypeByMangledName(const char *mangledName);
 
 const void *PLSwiftTypeOfField(const void *metadata, const char *name);
+const void *PLSwiftTypeOfClassField(const void *metadata, const char *name,
+                                    const void *const *genericArgs, size_t genericArgCount);
+BOOL PLSwiftTypeIsClass(const void *metadata);
 
 // Value witness facts. Stride is what array indexing needs; size is not, because a struct may
 // be padded.
@@ -101,6 +104,7 @@ void PLSwiftArrayRemoveAll(void *arrayField, const void *elementMetadata);
 void PLSwiftArrayAppendValue(void *arrayField, const void *value, const void *elementMetadata);
 BOOL PLSwiftDictionarySetValue(void *dictionary, const void *key, const void *keyMeta,
                                const void *value, const void *valueMeta);
+const void *PLSwiftOptionalMetadata(const void *wrappedMetadata);
 
 // Implemented in PLSwiftToggle.swift; see there for why they are not plain C.
 typedef void (*PLBoolCallback)(const void *token, BOOL value);
