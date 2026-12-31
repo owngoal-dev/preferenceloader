@@ -20,7 +20,9 @@ extern "C" {
 void PLSettings27HookEarly(void);
 void PLSettings27Start(void);
 UIViewController *PLSettings27PaneForPush(UINavigationController *navigation);
+void PLSettings27NoteReplacedHost(UIViewController *host);
 void PLSettings27FillDetailColumn(void);
+BOOL PLSettings27ShouldBlockNavBarHide(UINavigationController *navigation, BOOL hidden);
 // Settings URLs that name an entry (prefs:root=<entry>&path=..., App-prefs:...). TakeURL keeps
 // the entry a URL names and answers whether there is one; OpenTakenURL opens it on the given stack,
 // once that stack is on screen, and hands the pane the URL's parameters. See PLSettings27.m.

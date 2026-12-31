@@ -430,14 +430,14 @@ static char kPLBitmapImageKey;
 }
 
 - (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated {
-	if (hidden && PLRootListIsFilledContainer(self.viewControllers.firstObject)) {
+	if (PLSettings27ShouldBlockNavBarHide(self, hidden)) {
 		hidden = NO;
 	}
 	%orig(hidden, animated);
 }
 
 - (void)setNavigationBarHidden:(BOOL)hidden {
-	if (hidden && PLRootListIsFilledContainer(self.viewControllers.firstObject)) {
+	if (PLSettings27ShouldBlockNavBarHide(self, hidden)) {
 		hidden = NO;
 	}
 	%orig(hidden);
@@ -446,6 +446,7 @@ static char kPLBitmapImageKey;
 - (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
 	UIViewController *pane = PLSettings27PaneForPush(self);
 	if (pane && ![self.viewControllers containsObject:pane]) {
+		PLSettings27NoteReplacedHost(controller);
 		[(PSViewController *)pane setRootController:(id)self];
 		controller = pane;
 	}

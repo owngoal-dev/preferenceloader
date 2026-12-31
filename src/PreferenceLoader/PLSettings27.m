@@ -25,6 +25,7 @@ static PLSettings27Layout layout;
 static id sidebarState;
 static id selectionState;
 static UIViewController *savedDetailHost;
+static BOOL savedDetailNavBarHidden;
 static NSDictionary *coldURLEntry;
 static CFTimeInterval coldURLGraceUntil;
 static BOOL pendingColdLaunch;
@@ -122,10 +123,23 @@ static BOOL PLSettings27ResolveLayout(void) {
     layout.optionalItemID = PLSwiftOptionalMetadata(layout.itemID);
     layout.optionalItemSome =
         layout.optionalItemID ? PLSwiftEnumTagNamed(layout.optionalItemID, "some") : UINT32_MAX;
-    if (layout.selectionState) {
+    if (PLSwiftTypeIsClass(layout.selectionState) && layout.optionalItemID) {
+        const void *genericArgs[1] = {layout.itemID};
+        const void *storageType = PLSwiftTypeOfClassField(
+            layout.selectionState, "currentSelectionStorage", genericArgs);
         Ivar selectionIvar =
             class_getInstanceVariable((Class)layout.selectionState, "currentSelectionStorage");
-        if (selectionIvar) layout.currentSelectionOffset = (int32_t)ivar_getOffset(selectionIvar);
+        size_t optionalSize = PLSwiftTypeSize(layout.optionalItemID);
+        size_t instanceSize = class_getInstanceSize((Class)layout.selectionState);
+        if (selectionIvar && storageType == layout.optionalItemID && optionalSize > 0 &&
+            optionalSize <= 256) {
+            ptrdiff_t offset = ivar_getOffset(selectionIvar);
+            if (offset >= 16 && (size_t)offset + optionalSize <= instanceSize) {
+                layout.currentSelectionOffset = (int32_t)offset;
+            }
+        }
+    } else {
+        layout.selectionState = NULL;
     }
     const int32_t offsets[] = {
         layout.sections, layout.sectionLookup, layout.itemLookup,    layout.sectionIdentity,
@@ -348,6 +362,8 @@ static PL_SWIFTCALL void PLWithMutation(
     if (sidebarState != object) {
         [sidebarState release];
         sidebarState = [object retain];
+        [selectionState release];
+        selectionState = nil;
     }
     updating = YES;
     @try {
@@ -446,7 +462,7 @@ static PLSettings27SelectionKind PLSettings27ReadSelectionFromState(NSDictionary
     if (PLSwiftEnumTag(field, layout.optionalItemID) != layout.optionalItemSome)
         return PLSettings27SelectionNone;
 
-    uint8_t copy[256];
+    _Alignas(16) uint8_t copy[256];
     memset(copy, 0, size);
     PLSwiftValueInitializeWithCopy(copy, field, layout.optionalItemID);
     PLSwiftEnumProject(copy, layout.optionalItemID);
@@ -521,93 +537,204 @@ static PLSettings27SelectionKind PLSettings27ReadSelectionInView(UIView *view,
     return PLSettings27SelectionSystem;
 }
 
+static BOOL PLSettings27SelectionLayoutReady(void) {
+    return layout.selectionState && layout.selectionStateOffset >= 0 &&
+           layout.currentSelectionOffset >= 0 && layout.optionalItemID &&
+           layout.optionalItemSome != UINT32_MAX;
+}
+
 static UINavigationController *PLSettings27DetailColumn(void) {
     UISplitViewController *split = PLSettings27SplitViewController();
-    if (!split) return nil;
-
-    BOOL collapsed = split.isCollapsed;
+    if (!split || split.isCollapsed) return nil;
     UIViewController *column = [split viewControllerForColumn:UISplitViewControllerColumnSecondary];
-    UINavigationController *detail =
-        [column isKindOfClass:UINavigationController.class] ? (UINavigationController *)column
-                                                           : nil;
+    return [column isKindOfClass:UINavigationController.class] ? (UINavigationController *)column
+                                                               : nil;
+}
 
-    static int lastCollapsed = -1;
-    if (lastCollapsed != (int)collapsed) {
-        lastCollapsed = (int)collapsed;
-        PLRootListNote([NSString stringWithFormat:@"[iOS27] split view is %s",
-                                                  collapsed ? "collapsed" : "expanded"]);
-        // Before collapsing, hand SwiftUI's detail host back to the secondary column so it is not
-        // orphaned when we drop our reference. Never discard savedDetailHost while one of our panes
-        // still occupies the column, or subsequent taps on Apple rows could never restore it.
-        if (collapsed && detail && savedDetailHost &&
-            PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
-            fillingDetail = YES;
-            @try {
-                [detail setViewControllers:@[savedDetailHost] animated:NO];
-            } @catch (NSException *exception) {
-                PLRootListNote([NSString stringWithFormat:@"[iOS27] collapse restore raised %@: %@",
-                                                          exception.name, exception.reason]);
-            }
-            fillingDetail = NO;
-        }
-        if (!detail || !PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
-            [savedDetailHost release];
-            savedDetailHost = nil;
-        }
+static UINavigationController *PLSettings27SecondaryColumn(UISplitViewController *split) {
+    if (!split) return nil;
+    UIViewController *column = [split viewControllerForColumn:UISplitViewControllerColumnSecondary];
+    return [column isKindOfClass:UINavigationController.class] ? (UINavigationController *)column
+                                                               : nil;
+}
+
+void PLSettings27NoteReplacedHost(UIViewController *host) {
+    if (!host || host == savedDetailHost || PLRootListIsFilledContainer(host)) return;
+    [savedDetailHost release];
+    savedDetailHost = [host retain];
+}
+
+static void PLSettings27RestoreDetailHost(UINavigationController *detail) {
+    if (!detail || !PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
+        [savedDetailHost release];
+        savedDetailHost = nil;
+        savedDetailNavBarHidden = NO;
+        return;
     }
-    if (collapsed) return nil;
-
-    return detail;
+    if (!savedDetailHost) return;
+    UIViewController *host = [savedDetailHost retain];
+    BOOL hidden = savedDetailNavBarHidden;
+    fillingDetail = YES;
+    @try {
+        [detail setViewControllers:@[host] animated:NO];
+        [detail setNavigationBarHidden:hidden animated:NO];
+        [savedDetailHost release];
+        savedDetailHost = nil;
+        savedDetailNavBarHidden = NO;
+    } @catch (NSException *exception) {
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] restore raised %@: %@",
+                                                  exception.name, exception.reason]);
+    } @finally {
+        fillingDetail = NO;
+        [host release];
+    }
 }
 
 static void PLSettings27PlacePaneInDetailColumn(UINavigationController *detail,
-                                                UIViewController *pane) {
+                                                UIViewController *pane, BOOL popToRoot) {
     if (!detail || !pane) return;
     if (detail.viewControllers.firstObject == pane) {
-        if (detail.isNavigationBarHidden) [detail setNavigationBarHidden:NO animated:NO];
+        fillingDetail = YES;
+        @try {
+            if (popToRoot && detail.viewControllers.count > 1) {
+                [detail popToRootViewControllerAnimated:NO];
+            }
+            if (detail.isNavigationBarHidden) {
+                [detail setNavigationBarHidden:NO animated:NO];
+            }
+        } @catch (NSException *exception) {
+            PLRootListNote([NSString stringWithFormat:@"[iOS27] detail update raised %@: %@",
+                                                      exception.name, exception.reason]);
+        } @finally {
+            fillingDetail = NO;
+        }
         return;
     }
 
     UIViewController *root = detail.viewControllers.firstObject;
-    if (root && root != pane && root != savedDetailHost && !PLRootListIsFilledContainer(root)) {
-        [savedDetailHost release];
-        savedDetailHost = [root retain];
+    if (root && !PLRootListIsFilledContainer(root)) {
+        if (root != savedDetailHost) {
+            [savedDetailHost release];
+            savedDetailHost = [root retain];
+        }
+        savedDetailNavBarHidden = detail.isNavigationBarHidden;
     }
 
     fillingDetail = YES;
-    // Detach the pane if a collapse/expand transition left it in another navigation stack.
-    UINavigationController *oldNav = pane.navigationController;
-    if (oldNav && oldNav != detail) {
-        NSMutableArray *remaining = [oldNav.viewControllers mutableCopy];
-        [remaining removeObject:pane];
-        if (remaining.count) {
-            [oldNav setViewControllers:remaining animated:NO];
-        }
-        [remaining release];
-    }
-
-    if ([pane respondsToSelector:@selector(setRootController:)])
-        [pane performSelector:@selector(setRootController:) withObject:detail];
     @try {
+        NSArray<UIViewController *> *moved = @[pane];
+        // Detach the pane (and any subpages pushed on top of it) if a collapse/expand transition
+        // left it in another navigation stack.
+        UINavigationController *oldNav = pane.navigationController;
+        if (oldNav && oldNav != detail) {
+            NSArray<UIViewController *> *oldStack = oldNav.viewControllers;
+            NSUInteger index = [oldStack indexOfObjectIdenticalTo:pane];
+            if (index != NSNotFound) {
+                if (!popToRoot) {
+                    moved = [oldStack subarrayWithRange:NSMakeRange(index, oldStack.count - index)];
+                }
+                if (index > 0) {
+                    [oldNav setViewControllers:[oldStack subarrayWithRange:NSMakeRange(0, index)]
+                                      animated:NO];
+                }
+            }
+        }
+
+        for (UIViewController *controller in moved) {
+            if ([controller respondsToSelector:@selector(setRootController:)])
+                [controller performSelector:@selector(setRootController:) withObject:detail];
+        }
         [detail setNavigationBarHidden:NO animated:NO];
-        [detail setViewControllers:@[pane] animated:NO];
+        [detail setViewControllers:moved animated:NO];
     } @catch (NSException *exception) {
         PLRootListNote([NSString stringWithFormat:@"[iOS27] detail fill raised %@: %@",
                                                   exception.name, exception.reason]);
+    } @finally {
+        fillingDetail = NO;
     }
-    fillingDetail = NO;
+}
+
+static void PLSettings27FinishCollapse(void) {
+    if (fillingDetail) return;
+    UISplitViewController *split = PLSettings27SplitViewController();
+    if (!split || !split.isCollapsed) return;
+
+    UINavigationController *secondary = PLSettings27SecondaryColumn(split);
+    NSArray<UIViewController *> *moved = nil;
+    if (secondary && PLRootListIsFilledContainer(secondary.viewControllers.firstObject)) {
+        moved = [[secondary.viewControllers copy] autorelease];
+        PLSettings27RestoreDetailHost(secondary);
+    }
+
+    NSDictionary *entry = nil;
+    if (PLSettings27ReadSelectionFromState(&entry) != PLSettings27SelectionEntry || !entry) return;
+    UIViewController *pane = PLRootListPaneForEntry(entry);
+    if (!pane) return;
+
+    UINavigationController *target = PLSettings27Navigation();
+    if (!target || [target.viewControllers containsObject:pane]) return;
+
+    NSArray<UIViewController *> *stackToPush =
+        (moved.firstObject == pane) ? moved : @[pane];
+    fillingDetail = YES;
+    @try {
+        for (UIViewController *controller in stackToPush) {
+            if ([controller respondsToSelector:@selector(setRootController:)])
+                [controller performSelector:@selector(setRootController:) withObject:target];
+        }
+        NSArray<UIViewController *> *base =
+            target.viewControllers.count ? @[target.viewControllers.firstObject] : @[];
+        [target setViewControllers:[base arrayByAddingObjectsFromArray:stackToPush] animated:NO];
+    } @catch (NSException *exception) {
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] collapse move raised %@: %@",
+                                                  exception.name, exception.reason]);
+    } @finally {
+        fillingDetail = NO;
+    }
+}
+
+BOOL PLSettings27ShouldBlockNavBarHide(UINavigationController *navigation, BOOL hidden) {
+    if (!hidden || !PLRootListIsFilledContainer(navigation.topViewController)) return NO;
+    if (navigation == PLSettings27DetailColumn()) {
+        savedDetailNavBarHidden = YES;
+    }
+    return YES;
 }
 
 void PLSettings27FillDetailColumn(void) {
     if (fillingDetail || !PLSettings27EnsureLayout()) return;
 
-    UINavigationController *detail = PLSettings27DetailColumn();
+    UISplitViewController *split = PLSettings27SplitViewController();
+    if (!split) return;
+
+    BOOL collapsed = split.isCollapsed;
+    static int lastCollapsed = -1;
+    if (lastCollapsed != (int)collapsed) {
+        int previous = lastCollapsed;
+        lastCollapsed = (int)collapsed;
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] split view is %s",
+                                                  collapsed ? "collapsed" : "expanded"]);
+        if (collapsed && previous == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PLSettings27FinishCollapse();
+            });
+            return;
+        }
+        UINavigationController *secondary = PLSettings27SecondaryColumn(split);
+        if (!secondary || !PLRootListIsFilledContainer(secondary.viewControllers.firstObject)) {
+            [savedDetailHost release];
+            savedDetailHost = nil;
+            savedDetailNavBarHidden = NO;
+        }
+    }
+    if (collapsed) return;
+
+    UINavigationController *detail = PLSettings27SecondaryColumn(split);
     if (!detail) return;
 
     NSDictionary *entry = nil;
     PLSettings27SelectionKind kind = PLSettings27ReadSelectionFromState(&entry);
     if (kind == PLSettings27SelectionUnknown) {
-        UISplitViewController *split = PLSettings27SplitViewController();
         UIViewController *primary =
             [split viewControllerForColumn:UISplitViewControllerColumnPrimary];
         if ([primary isKindOfClass:UINavigationController.class]) {
@@ -619,8 +746,8 @@ void PLSettings27FillDetailColumn(void) {
 
     if (kind == PLSettings27SelectionSystem) {
         // On a cold URL launch, Settings still receives options.URLContexts and its own async
-        // route falls back to an Apple section right after our pane opens. Hold our pane through
-        // that initial bounce without blocking later user taps.
+        // route fires multiple mutations (start + commit) falling back to an Apple section right
+        // after our pane opens. Hold our pane through that brief startup bounce window.
         if (coldURLEntry && CACurrentMediaTime() < coldURLGraceUntil &&
             PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
             PLSettings27SetSelectionForEntry(coldURLEntry);
@@ -630,31 +757,27 @@ void PLSettings27FillDetailColumn(void) {
         coldURLEntry = nil;
         coldURLGraceUntil = 0;
 
-        if (savedDetailHost && detail.viewControllers.firstObject != savedDetailHost) {
-            fillingDetail = YES;
-            @try {
-                [detail setViewControllers:@[savedDetailHost] animated:NO];
-            } @catch (NSException *exception) {
-                PLRootListNote([NSString stringWithFormat:@"[iOS27] restore raised %@: %@",
-                                                          exception.name, exception.reason]);
-            }
-            fillingDetail = NO;
-        }
+        PLSettings27RestoreDetailHost(detail);
         return;
     }
 
     if (kind != PLSettings27SelectionEntry || !entry) return;
 
-    UIViewController *pane = PLRootListPaneForEntry(entry);
-    if (!pane) return;
-    if (detail.viewControllers.firstObject == pane) {
-        if (detail.isNavigationBarHidden) [detail setNavigationBarHidden:NO animated:NO];
-        return;
+    if (coldURLEntry && entry != coldURLEntry) {
+        [coldURLEntry release];
+        coldURLEntry = nil;
+        coldURLGraceUntil = 0;
     }
 
-    PLSettings27PlacePaneInDetailColumn(detail, pane);
-    PLRootListNote([NSString stringWithFormat:@"[iOS27] filled detail column with %@",
-                                              entry[@"label"]]);
+    UIViewController *pane = PLRootListPaneForEntry(entry);
+    if (!pane) return;
+
+    BOOL alreadyRoot = (detail.viewControllers.firstObject == pane);
+    PLSettings27PlacePaneInDetailColumn(detail, pane, NO);
+    if (!alreadyRoot) {
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] filled detail column with %@",
+                                                  entry[@"label"]]);
+    }
 }
 
 UIViewController *PLSettings27PaneForPush(UINavigationController *navigation) {
@@ -763,8 +886,7 @@ UINavigationController *PLSettings27Navigation(void) {
     UIWindow *key = PLSettings27KeyWindow();
     for (UIViewController *controller = key.rootViewController; controller;
          controller = controller.childViewControllers.firstObject) {
-        if ([controller isKindOfClass:UINavigationController.class])
-            return (UINavigationController *)controller;
+        if ([controller isKindOfClass:UINavigationController.class]) return (UINavigationController *)controller;
     }
     return nil;
 }
@@ -788,13 +910,18 @@ void PLSettings27OpenTakenURL(UINavigationController *navigation) {
             [coldURLEntry release];
             coldURLEntry = [entry retain];
             coldURLGraceUntil = CACurrentMediaTime() + 1.0;
+        } else {
+            [coldURLEntry release];
+            coldURLEntry = nil;
+            coldURLGraceUntil = 0;
         }
         PLSettings27SetSelectionForEntry(entry);
-        PLSettings27PlacePaneInDetailColumn(detail, pane);
+        PLSettings27PlacePaneInDetailColumn(detail, pane, YES);
     } else {
         // Pushed from outside Settings' own navigation, a controller is wrapped as a foreign entry,
         // and a page pushed from inside such a wrapper lands on Settings' blank error page. Setting
         // the stack keeps the pane a plain member of it.
+        PLSettings27SetSelectionForEntry(entry);
         if (navigation.viewControllers.count > 1) [navigation popToRootViewControllerAnimated:NO];
         if ([pane respondsToSelector:@selector(setRootController:)])
             [pane performSelector:@selector(setRootController:) withObject:navigation];
@@ -868,7 +995,7 @@ void PLSettings27Start(void) {
     if (!PLSettings27EnsureLayout()) {
         return;
     }
-    if (hookedMutations) {
+    if (hookedMutations && PLSettings27SelectionLayoutReady()) {
         PLPrepareRootListIcons(^{});
         return;
     }

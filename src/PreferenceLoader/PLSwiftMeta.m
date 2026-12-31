@@ -186,7 +186,12 @@ static size_t PLSymbolicMangledLength(const char *name) {
     return (size_t)(cursor - start);
 }
 
-const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
+BOOL PLSwiftTypeIsClass(const void *metadata) {
+    return PLIsClassMetadata(metadata);
+}
+
+static const void *PLSwiftTypeOfFieldInternal(const void *metadata, const char *name,
+                                              const void *const *explicitArgs) {
     if (!metadata || !name)
         return NULL;
     const void *descriptor = PLDescriptor(metadata);
@@ -195,8 +200,8 @@ const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
     uint32_t flags = *(const uint32_t *)descriptor;
     uint32_t kind = flags & 0x1f;
     BOOL isClass = PLIsClassMetadata(metadata);
-    // Class generic arguments need a descriptor-dependent offset, not metadata +a 2.
-    if (isClass ? (kind != 16 || (flags & 0x80)) : (kind != 17 && kind != 18))
+    // Class generic arguments need a descriptor-dependent offset unless the caller supplied them.
+    if (isClass ? (kind != 16 || ((flags & 0x80) && !explicitArgs)) : (kind != 17 && kind != 18))
         return NULL;
     const void *fd = PLFieldDescriptor(metadata);
     PLTypeByNameFn fn = PLTypeByNameResolver();
@@ -211,10 +216,21 @@ const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
         const char *mangled = PLRelative(slot, *(const int32_t *)slot, NO);
         if (!mangled)
             return NULL;
-        const void *const *arguments = isClass ? NULL : (const void *const *)metadata + 2;
+        const void *const *arguments =
+            explicitArgs ? explicitArgs : (isClass ? NULL : (const void *const *)metadata + 2);
         return fn(mangled, PLSymbolicMangledLength(mangled), descriptor, arguments);
     }
     return NULL;
+}
+
+const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
+    return PLSwiftTypeOfFieldInternal(metadata, name, NULL);
+}
+
+const void *PLSwiftTypeOfClassField(const void *metadata, const char *name,
+                                    const void *const *genericArgs) {
+    if (!PLIsClassMetadata(metadata)) return NULL;
+    return PLSwiftTypeOfFieldInternal(metadata, name, genericArgs);
 }
 
 int32_t PLSwiftStructOffsetOfField(const void *metadata, const char *name) {
