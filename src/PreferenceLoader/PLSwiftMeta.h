@@ -101,6 +101,7 @@ void PLSwiftArrayRemoveAll(void *arrayField, const void *elementMetadata);
 void PLSwiftArrayAppendValue(void *arrayField, const void *value, const void *elementMetadata);
 BOOL PLSwiftDictionarySetValue(void *dictionary, const void *key, const void *keyMeta,
                                const void *value, const void *valueMeta);
+const void *PLSwiftOptionalMetadata(const void *wrappedMetadata);
 
 // Implemented in PLSwiftToggle.swift; see there for why they are not plain C.
 typedef void (*PLBoolCallback)(const void *token, BOOL value);

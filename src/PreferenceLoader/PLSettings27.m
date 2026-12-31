@@ -11,16 +11,25 @@ typedef struct {
     const void *state, *optionalSnapshot, *snapshot, *section, *item;
     const void *sectionID, *itemID, *viewType, *label, *iconType;
     const void *header, *footer, *secondary;
+    const void *selectionState, *optionalItemID;
     int32_t cachedSnapshot, sections, sectionLookup, itemLookup;
     int32_t sectionIdentity, items, headerText, footerText;
     int32_t itemIdentity, itemType, labelText, secondaryText, badgeNumber;
     int32_t icon, iconTypeOffset;
+    int32_t selectionStateOffset, currentSelectionOffset;
     uint32_t some, sectionTag, itemTag, labelTag, noIcon, utIcon;
+    uint32_t optionalItemSome;
 } PLSettings27Layout;
 
 static PLSettings27Layout layout;
 static id sidebarState;
+static id selectionState;
+static UIViewController *savedDetailHost;
+static NSDictionary *coldURLEntry;
+static CFTimeInterval coldURLGraceUntil;
+static BOOL pendingColdLaunch;
 static BOOL updating;
+static BOOL fillingDetail;
 static BOOL hookedMutations;
 
 static const void *PLSettings27Type(NSString *module, NSString *name, char kind) {
@@ -107,6 +116,17 @@ static BOOL PLSettings27ResolveLayout(void) {
     layout.labelTag = PLSwiftEnumTagNamed(layout.viewType, "label");
     layout.noIcon = PLSwiftEnumTagNamed(layout.iconType, "none");
     layout.utIcon = PLSwiftEnumTagNamed(layout.iconType, "utType");
+    layout.selectionState = PLSwiftTypeOfField(layout.state, "_selectionState");
+    layout.selectionStateOffset = PLSwiftClassOffsetOfField(layout.state, "_selectionState");
+    layout.currentSelectionOffset = -1;
+    layout.optionalItemID = PLSwiftOptionalMetadata(layout.itemID);
+    layout.optionalItemSome =
+        layout.optionalItemID ? PLSwiftEnumTagNamed(layout.optionalItemID, "some") : UINT32_MAX;
+    if (layout.selectionState) {
+        Ivar selectionIvar =
+            class_getInstanceVariable((Class)layout.selectionState, "currentSelectionStorage");
+        if (selectionIvar) layout.currentSelectionOffset = (int32_t)ivar_getOffset(selectionIvar);
+    }
     const int32_t offsets[] = {
         layout.sections, layout.sectionLookup, layout.itemLookup,    layout.sectionIdentity,
         layout.items,    layout.headerText,    layout.footerText,    layout.itemIdentity,
@@ -271,6 +291,7 @@ static void PLSettings27Inject(CFRunLoopObserverRef observer, CFRunLoopActivity 
     updating = YES;
     @try {
         PLSettings27Update();
+        PLSettings27FillDetailColumn();
     } @finally {
         updating = NO;
     }
@@ -313,7 +334,17 @@ static PL_SWIFTCALL void PLWithMutation(
                            registrar, error);
     if (*error || updating || !NSThread.isMainThread || !PLSettings27EnsureLayout()) return;
     id object = *(__unsafe_unretained id const *)subject;
-    if (!object || object_getClass(object) != (Class)layout.state) return;
+    if (!object) return;
+    Class cls = object_getClass(object);
+    if (layout.selectionState && cls == (Class)layout.selectionState) {
+        if (selectionState != object) {
+            [selectionState release];
+            selectionState = [object retain];
+        }
+        PLSettings27FillDetailColumn();
+        return;
+    }
+    if (cls != (Class)layout.state) return;
     if (sidebarState != object) {
         [sidebarState release];
         sidebarState = [object retain];
@@ -334,6 +365,36 @@ static BOOL PLSettings27HookMutations(void) {
     return PLOriginalWithMutation != NULL;
 }
 
+static UIWindow *PLSettings27KeyWindow(void) {
+    UIWindow *key = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow) key = window;
+    }
+    return key;
+}
+
+static UISplitViewController *PLSettings27FindSplitViewController(UIViewController *controller,
+                                                                  int depth) {
+    if (!controller || depth > 30) return nil;
+    if ([controller isKindOfClass:UISplitViewController.class])
+        return (UISplitViewController *)controller;
+    UISplitViewController *found =
+        PLSettings27FindSplitViewController(controller.presentedViewController, depth + 1);
+    if (found) return found;
+    for (UIViewController *child in controller.childViewControllers) {
+        found = PLSettings27FindSplitViewController(child, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UISplitViewController *PLSettings27SplitViewController(void) {
+    UIWindow *key = PLSettings27KeyWindow();
+    return key ? PLSettings27FindSplitViewController(key.rootViewController, 0) : nil;
+}
+
 static UICollectionView *PLFindCollectionView(UIView *view) {
     if ([view isKindOfClass:UICollectionView.class]) return (UICollectionView *)view;
     for (UIView *subview in view.subviews) {
@@ -343,16 +404,268 @@ static UICollectionView *PLFindCollectionView(UIView *view) {
     return nil;
 }
 
-UIViewController *PLSettings27PaneForPush(UINavigationController *navigation) {
-    if (!layout.state || navigation.viewControllers.count != 1) return nil;
-    UICollectionView *list = PLFindCollectionView(navigation.viewControllers.firstObject.view);
+static id PLSettings27SelectionState(void) {
+    if (!selectionState && sidebarState && layout.selectionState &&
+        layout.selectionStateOffset >= 0) {
+        id candidate = *(__unsafe_unretained id *)((uint8_t *)(void *)sidebarState +
+                                                   layout.selectionStateOffset);
+        if (candidate && object_getClass(candidate) == (Class)layout.selectionState) {
+            selectionState = [candidate retain];
+        }
+    }
+    return selectionState;
+}
+
+static NSDictionary *PLSettings27EntryForIdentifierKey(NSString *key) {
+    static NSString *const prefix = @"preferenceloader:";
+    if (![key hasPrefix:prefix]) return nil;
+    NSString *identifier = [key substringFromIndex:prefix.length];
+    for (NSDictionary *entry in PLRootListPreferenceEntries()) {
+        if ([entry[@"identifier"] isEqual:identifier]) return entry;
+    }
+    return nil;
+}
+
+typedef NS_ENUM(NSInteger, PLSettings27SelectionKind) {
+    PLSettings27SelectionUnknown = 0,
+    PLSettings27SelectionNone,
+    PLSettings27SelectionSystem,
+    PLSettings27SelectionEntry,
+};
+
+static PLSettings27SelectionKind PLSettings27ReadSelectionFromState(NSDictionary **entryOut) {
+    if (entryOut) *entryOut = nil;
+    id state = PLSettings27SelectionState();
+    if (!state || layout.currentSelectionOffset < 0 || !layout.optionalItemID ||
+        layout.optionalItemSome == UINT32_MAX)
+        return PLSettings27SelectionUnknown;
+    size_t size = PLSwiftTypeSize(layout.optionalItemID);
+    if (size == 0 || size > 256) return PLSettings27SelectionUnknown;
+
+    const void *field = (const uint8_t *)(void *)state + layout.currentSelectionOffset;
+    if (PLSwiftEnumTag(field, layout.optionalItemID) != layout.optionalItemSome)
+        return PLSettings27SelectionNone;
+
+    uint8_t copy[256];
+    memset(copy, 0, size);
+    PLSwiftValueInitializeWithCopy(copy, field, layout.optionalItemID);
+    PLSwiftEnumProject(copy, layout.optionalItemID);
+
+    char *raw = NULL;
+    if (PLSwiftEnumTag(copy, layout.itemID) == layout.itemTag) {
+        PLSwiftEnumProject(copy, layout.itemID);
+        raw = PLSwiftStringCopyUTF8(copy);
+        PLSwiftEnumInject(copy, layout.itemTag, layout.itemID);
+    }
+    PLSwiftEnumInject(copy, layout.optionalItemSome, layout.optionalItemID);
+    PLSwiftValueDestroy(copy, layout.optionalItemID);
+
+    if (!raw) return PLSettings27SelectionSystem;
+    NSString *key = [NSString stringWithUTF8String:raw];
+    free(raw);
+    NSDictionary *entry = key ? PLSettings27EntryForIdentifierKey(key) : nil;
+    if (!entry) return PLSettings27SelectionSystem;
+    if (entryOut) *entryOut = entry;
+    return PLSettings27SelectionEntry;
+}
+
+static void PLSettings27SetSelectionForEntry(NSDictionary *entry) {
+    id state = PLSettings27SelectionState();
+    if (state && entry && layout.currentSelectionOffset >= 0 && layout.optionalItemID &&
+        layout.optionalItemSome != UINT32_MAX) {
+        size_t size = PLSwiftTypeSize(layout.optionalItemID);
+        if (size > 0 && size <= 256) {
+            void *field = (uint8_t *)(void *)state + layout.currentSelectionOffset;
+            NSString *key = [@"preferenceloader:" stringByAppendingString:entry[@"identifier"]];
+            PLSwiftValueDestroy(field, layout.optionalItemID);
+            memset(field, 0, size);
+            PLSwiftStringInitialize(key.UTF8String, field);
+            PLSwiftEnumInject(field, layout.itemTag, layout.itemID);
+            PLSwiftEnumInject(field, layout.optionalItemSome, layout.optionalItemID);
+        }
+    }
+
+    UISplitViewController *split = PLSettings27SplitViewController();
+    UIViewController *primary =
+        split ? [split viewControllerForColumn:UISplitViewControllerColumnPrimary] : nil;
+    if (![primary isKindOfClass:UINavigationController.class]) return;
+    UICollectionView *list = PLFindCollectionView(
+        ((UINavigationController *)primary).viewControllers.firstObject.viewIfLoaded);
+    if (!list) return;
+    NSArray<NSDictionary *> *entries = PLRootListPreferenceEntries();
+    NSUInteger itemIndex = [entries indexOfObject:entry];
+    NSInteger last = list.numberOfSections - 1;
+    if (itemIndex == NSNotFound || last < 0 ||
+        [list numberOfItemsInSection:last] != (NSInteger)entries.count)
+        return;
+    NSIndexPath *path = [NSIndexPath indexPathForItem:(NSInteger)itemIndex inSection:last];
+    [list selectItemAtIndexPath:path
+                       animated:NO
+                 scrollPosition:UICollectionViewScrollPositionNone];
+}
+
+static PLSettings27SelectionKind PLSettings27ReadSelectionInView(UIView *view,
+                                                                 NSDictionary **entryOut) {
+    if (entryOut) *entryOut = nil;
+    UICollectionView *list = PLFindCollectionView(view);
+    if (!list) return PLSettings27SelectionUnknown;
     NSArray<NSIndexPath *> *selected = list.indexPathsForSelectedItems;
+    if (selected.count == 0) return PLSettings27SelectionNone;
     NSArray<NSDictionary *> *entries = PLRootListPreferenceEntries();
     NSInteger last = list.numberOfSections - 1;
-    if (selected.count != 1 || selected.firstObject.section != last ||
-        [list numberOfItemsInSection:last] != (NSInteger)entries.count)
+    if (selected.count == 1 && selected.firstObject.section == last &&
+        [list numberOfItemsInSection:last] == (NSInteger)entries.count) {
+        if (entryOut) *entryOut = entries[selected.firstObject.item];
+        return PLSettings27SelectionEntry;
+    }
+    return PLSettings27SelectionSystem;
+}
+
+static UINavigationController *PLSettings27DetailColumn(void) {
+    UISplitViewController *split = PLSettings27SplitViewController();
+    if (!split) return nil;
+
+    BOOL collapsed = split.isCollapsed;
+    UIViewController *column = [split viewControllerForColumn:UISplitViewControllerColumnSecondary];
+    UINavigationController *detail =
+        [column isKindOfClass:UINavigationController.class] ? (UINavigationController *)column
+                                                           : nil;
+
+    static int lastCollapsed = -1;
+    if (lastCollapsed != (int)collapsed) {
+        lastCollapsed = (int)collapsed;
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] split view is %s",
+                                                  collapsed ? "collapsed" : "expanded"]);
+        // Before collapsing, hand SwiftUI's detail host back to the secondary column so it is not
+        // orphaned when we drop our reference. Never discard savedDetailHost while one of our panes
+        // still occupies the column, or subsequent taps on Apple rows could never restore it.
+        if (collapsed && detail && savedDetailHost &&
+            PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
+            fillingDetail = YES;
+            @try {
+                [detail setViewControllers:@[savedDetailHost] animated:NO];
+            } @catch (NSException *exception) {
+                PLRootListNote([NSString stringWithFormat:@"[iOS27] collapse restore raised %@: %@",
+                                                          exception.name, exception.reason]);
+            }
+            fillingDetail = NO;
+        }
+        if (!detail || !PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
+            [savedDetailHost release];
+            savedDetailHost = nil;
+        }
+    }
+    if (collapsed) return nil;
+
+    return detail;
+}
+
+static void PLSettings27PlacePaneInDetailColumn(UINavigationController *detail,
+                                                UIViewController *pane) {
+    if (!detail || !pane) return;
+    if (detail.viewControllers.firstObject == pane) {
+        if (detail.isNavigationBarHidden) [detail setNavigationBarHidden:NO animated:NO];
+        return;
+    }
+
+    UIViewController *root = detail.viewControllers.firstObject;
+    if (root && root != pane && root != savedDetailHost && !PLRootListIsFilledContainer(root)) {
+        [savedDetailHost release];
+        savedDetailHost = [root retain];
+    }
+
+    fillingDetail = YES;
+    // Detach the pane if a collapse/expand transition left it in another navigation stack.
+    UINavigationController *oldNav = pane.navigationController;
+    if (oldNav && oldNav != detail) {
+        NSMutableArray *remaining = [oldNav.viewControllers mutableCopy];
+        [remaining removeObject:pane];
+        if (remaining.count) {
+            [oldNav setViewControllers:remaining animated:NO];
+        }
+        [remaining release];
+    }
+
+    if ([pane respondsToSelector:@selector(setRootController:)])
+        [pane performSelector:@selector(setRootController:) withObject:detail];
+    @try {
+        [detail setNavigationBarHidden:NO animated:NO];
+        [detail setViewControllers:@[pane] animated:NO];
+    } @catch (NSException *exception) {
+        PLRootListNote([NSString stringWithFormat:@"[iOS27] detail fill raised %@: %@",
+                                                  exception.name, exception.reason]);
+    }
+    fillingDetail = NO;
+}
+
+void PLSettings27FillDetailColumn(void) {
+    if (fillingDetail || !PLSettings27EnsureLayout()) return;
+
+    UINavigationController *detail = PLSettings27DetailColumn();
+    if (!detail) return;
+
+    NSDictionary *entry = nil;
+    PLSettings27SelectionKind kind = PLSettings27ReadSelectionFromState(&entry);
+    if (kind == PLSettings27SelectionUnknown) {
+        UISplitViewController *split = PLSettings27SplitViewController();
+        UIViewController *primary =
+            [split viewControllerForColumn:UISplitViewControllerColumnPrimary];
+        if ([primary isKindOfClass:UINavigationController.class]) {
+            kind = PLSettings27ReadSelectionInView(
+                ((UINavigationController *)primary).viewControllers.firstObject.viewIfLoaded,
+                &entry);
+        }
+    }
+
+    if (kind == PLSettings27SelectionSystem) {
+        // On a cold URL launch, Settings still receives options.URLContexts and its own async
+        // route falls back to an Apple section right after our pane opens. Hold our pane through
+        // that initial bounce without blocking later user taps.
+        if (coldURLEntry && CACurrentMediaTime() < coldURLGraceUntil &&
+            PLRootListIsFilledContainer(detail.viewControllers.firstObject)) {
+            PLSettings27SetSelectionForEntry(coldURLEntry);
+            return;
+        }
+        [coldURLEntry release];
+        coldURLEntry = nil;
+        coldURLGraceUntil = 0;
+
+        if (savedDetailHost && detail.viewControllers.firstObject != savedDetailHost) {
+            fillingDetail = YES;
+            @try {
+                [detail setViewControllers:@[savedDetailHost] animated:NO];
+            } @catch (NSException *exception) {
+                PLRootListNote([NSString stringWithFormat:@"[iOS27] restore raised %@: %@",
+                                                          exception.name, exception.reason]);
+            }
+            fillingDetail = NO;
+        }
+        return;
+    }
+
+    if (kind != PLSettings27SelectionEntry || !entry) return;
+
+    UIViewController *pane = PLRootListPaneForEntry(entry);
+    if (!pane) return;
+    if (detail.viewControllers.firstObject == pane) {
+        if (detail.isNavigationBarHidden) [detail setNavigationBarHidden:NO animated:NO];
+        return;
+    }
+
+    PLSettings27PlacePaneInDetailColumn(detail, pane);
+    PLRootListNote([NSString stringWithFormat:@"[iOS27] filled detail column with %@",
+                                              entry[@"label"]]);
+}
+
+UIViewController *PLSettings27PaneForPush(UINavigationController *navigation) {
+    if (!layout.state || navigation.viewControllers.count != 1) return nil;
+    if (PLRootListIsFilledContainer(navigation.viewControllers.firstObject)) return nil;
+    if (navigation == PLSettings27DetailColumn()) return nil;
+    NSDictionary *entry = nil;
+    if (PLSettings27ReadSelectionInView(navigation.viewControllers.firstObject.view, &entry) !=
+        PLSettings27SelectionEntry)
         return nil;
-    return PLRootListPaneForEntry(entries[selected.firstObject.item]);
+    return entry ? PLRootListPaneForEntry(entry) : nil;
 }
 
 // --- opening an entry from a Settings URL ---------------------------------------------------------
@@ -419,7 +732,7 @@ static NSDictionary *PLSettings27EntryForURL(NSURL *url, NSDictionary<NSString *
     return nil;
 }
 
-BOOL PLSettings27TakeURL(NSURL *url) {
+BOOL PLSettings27TakeURL(NSURL *url, BOOL coldLaunch) {
     NSDictionary<NSString *, NSString *> *parameters = nil;
     NSDictionary *entry = PLSettings27EntryForURL(url, &parameters);
     if (!entry) return NO;
@@ -428,20 +741,30 @@ BOOL PLSettings27TakeURL(NSURL *url) {
     pendingRecord = [entry retain];
     [pendingParameters release];
     pendingParameters = [parameters copy];
+    pendingColdLaunch = coldLaunch;
     return YES;
 }
 
 // Settings' navigation stack, from the key window down.
 UINavigationController *PLSettings27Navigation(void) {
-    UIWindow *key = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows)
-            if (window.isKeyWindow) key = window;
+    UINavigationController *detail = PLSettings27DetailColumn();
+    if (detail) return detail;
+    UISplitViewController *split = PLSettings27SplitViewController();
+    if (split) {
+        UIViewController *compact =
+            [split viewControllerForColumn:UISplitViewControllerColumnCompact];
+        if ([compact isKindOfClass:UINavigationController.class] && compact.viewIfLoaded.window)
+            return (UINavigationController *)compact;
+        UIViewController *primary =
+            [split viewControllerForColumn:UISplitViewControllerColumnPrimary];
+        if ([primary isKindOfClass:UINavigationController.class] && primary.viewIfLoaded.window)
+            return (UINavigationController *)primary;
     }
+    UIWindow *key = PLSettings27KeyWindow();
     for (UIViewController *controller = key.rootViewController; controller;
          controller = controller.childViewControllers.firstObject) {
-        if ([controller isKindOfClass:UINavigationController.class]) return (UINavigationController *)controller;
+        if ([controller isKindOfClass:UINavigationController.class])
+            return (UINavigationController *)controller;
     }
     return nil;
 }
@@ -451,18 +774,33 @@ void PLSettings27OpenTakenURL(UINavigationController *navigation) {
     if (!navigation.viewIfLoaded.window) return;
     NSDictionary *entry = [pendingRecord autorelease];
     NSDictionary<NSString *, NSString *> *parameters = [pendingParameters autorelease];
+    BOOL coldLaunch = pendingColdLaunch;
     pendingRecord = nil;
     pendingParameters = nil;
+    pendingColdLaunch = NO;
     if (!entry || !navigation) return;
     UIViewController *pane = PLRootListPaneForEntry(entry);
     if (!pane) return;
-    // Pushed from outside Settings' own navigation, a controller is wrapped as a foreign entry, and
-    // a page pushed from inside such a wrapper lands on Settings' blank error page. Setting the
-    // stack keeps the pane a plain member of it.
-    if (navigation.viewControllers.count > 1) [navigation popToRootViewControllerAnimated:NO];
-    if ([pane respondsToSelector:@selector(setRootController:)])
-        [pane performSelector:@selector(setRootController:) withObject:navigation];
-    [navigation setViewControllers:[navigation.viewControllers arrayByAddingObject:pane] animated:NO];
+
+    UINavigationController *detail = PLSettings27DetailColumn();
+    if (detail && navigation == detail) {
+        if (coldLaunch) {
+            [coldURLEntry release];
+            coldURLEntry = [entry retain];
+            coldURLGraceUntil = CACurrentMediaTime() + 1.0;
+        }
+        PLSettings27SetSelectionForEntry(entry);
+        PLSettings27PlacePaneInDetailColumn(detail, pane);
+    } else {
+        // Pushed from outside Settings' own navigation, a controller is wrapped as a foreign entry,
+        // and a page pushed from inside such a wrapper lands on Settings' blank error page. Setting
+        // the stack keeps the pane a plain member of it.
+        if (navigation.viewControllers.count > 1) [navigation popToRootViewControllerAnimated:NO];
+        if ([pane respondsToSelector:@selector(setRootController:)])
+            [pane performSelector:@selector(setRootController:) withObject:navigation];
+        [navigation setViewControllers:[navigation.viewControllers arrayByAddingObject:pane]
+                              animated:NO];
+    }
     PLRootListNote([NSString stringWithFormat:@"[url] opened %@ with %@", entry[@"label"], parameters]);
     if ([pane respondsToSelector:@selector(handleURL:withCompletion:)]) {
         [(id<PLURLHandling>)pane handleURL:parameters withCompletion:nil];
