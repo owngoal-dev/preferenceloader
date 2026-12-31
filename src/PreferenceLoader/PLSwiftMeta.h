@@ -20,7 +20,7 @@ const void *PLSwiftTypeByMangledName(const char *mangledName);
 
 const void *PLSwiftTypeOfField(const void *metadata, const char *name);
 const void *PLSwiftTypeOfClassField(const void *metadata, const char *name,
-                                    const void *const *genericArgs);
+                                    const void *const *genericArgs, size_t genericArgCount);
 BOOL PLSwiftTypeIsClass(const void *metadata);
 
 // Value witness facts. Stride is what array indexing needs; size is not, because a struct may

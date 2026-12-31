@@ -82,6 +82,11 @@ enum {
 enum {
     kPLClassDescNumFields         = 36,
     kPLClassDescFieldVectorOffset = 40,   // in pointer-sized words from the metadata
+    // Trailing TargetTypeGenericContextDescriptorHeader (when IsGeneric, flags & 0x80, is set):
+    // InstantiationCache (+44), DefaultInstantiationPattern (+48), then Base:
+    // NumParams (+52), NumRequirements (+54), NumKeyArguments (+56), NumExtraArguments (+58).
+    kPLClassDescGenericNumParams  = 52,
+    kPLClassDescGenericNumKeyArgs = 56,
 };
 
 // A class's first word is its isa, a pointer; every other metadata kind puts a small integer
@@ -228,8 +233,19 @@ const void *PLSwiftTypeOfField(const void *metadata, const char *name) {
 }
 
 const void *PLSwiftTypeOfClassField(const void *metadata, const char *name,
-                                    const void *const *genericArgs) {
+                                    const void *const *genericArgs, size_t genericArgCount) {
     if (!PLIsClassMetadata(metadata)) return NULL;
+    const void *descriptor = PLDescriptor(metadata);
+    if (!descriptor) return NULL;
+    uint32_t flags = *(const uint32_t *)descriptor;
+    if ((flags & 0x80) != 0) {
+        uint16_t numParams =
+            *(const uint16_t *)((const uint8_t *)descriptor + kPLClassDescGenericNumParams);
+        uint16_t numKeyArgs =
+            *(const uint16_t *)((const uint8_t *)descriptor + kPLClassDescGenericNumKeyArgs);
+        if (!genericArgs || numParams != genericArgCount || numKeyArgs != genericArgCount)
+            return NULL;
+    }
     return PLSwiftTypeOfFieldInternal(metadata, name, genericArgs);
 }
 

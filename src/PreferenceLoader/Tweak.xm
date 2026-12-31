@@ -444,9 +444,8 @@ static char kPLBitmapImageKey;
 }
 
 - (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
-	UIViewController *pane = PLSettings27PaneForPush(self);
-	if (pane && ![self.viewControllers containsObject:pane]) {
-		PLSettings27NoteReplacedHost(controller);
+	UIViewController *pane = PLSettings27PaneForPush(self, controller);
+	if (pane) {
 		[(PSViewController *)pane setRootController:(id)self];
 		controller = pane;
 	}

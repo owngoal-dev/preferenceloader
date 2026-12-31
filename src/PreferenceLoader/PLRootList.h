@@ -19,8 +19,8 @@ extern "C" {
 
 void PLSettings27HookEarly(void);
 void PLSettings27Start(void);
-UIViewController *PLSettings27PaneForPush(UINavigationController *navigation);
-void PLSettings27NoteReplacedHost(UIViewController *host);
+UIViewController *PLSettings27PaneForPush(UINavigationController *navigation,
+                                         UIViewController *replacedHost);
 void PLSettings27FillDetailColumn(void);
 BOOL PLSettings27ShouldBlockNavBarHide(UINavigationController *navigation, BOOL hidden);
 // Settings URLs that name an entry (prefs:root=<entry>&path=..., App-prefs:...). TakeURL keeps
