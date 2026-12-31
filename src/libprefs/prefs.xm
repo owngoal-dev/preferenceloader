@@ -3,14 +3,14 @@
 #import <Preferences/PSBundleController.h>
 #import <Preferences/PSTableCell.h>
 #import <substrate.h>
-#import <roothide.h>
 
 #import <dlfcn.h>
+#import "../paths.h"
 
 #import "prefs.h"
 
 #define DEBUG_TAG "libprefs"
-#import "debug.h"
+#import "../PreferenceLoader/debug.h"
 
 /* {{{ Imports (Preferences.framework) */
 extern "C" NSArray* SpecifiersFromPlist(NSDictionary* plist,
@@ -350,7 +350,7 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 
 // This hook does not seem to be needed on modern iOS, and actually breaks some things
 // (Safari settings after entering a subpane, blank titles on Phone > Mute Unknown Calls
-// and Phone > Call Blocking and Identification). 
+// and Phone > Call Blocking and Identification).
 // However, I'm not sure what iOS versions need it (and we want to still support rootful),
 // so I'm leaving it here but gated.
 
@@ -392,10 +392,14 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 	#if SIMULATOR
 	NSRange sysRange = [path rangeOfString:@"/opt/simject/PreferenceBundles" options:0];
 	#else
-	NSRange sysRange = [path rangeOfString:jbroot(@"/System/Library/PreferenceBundles") options:0];
+	NSRange sysRange = [path rangeOfString:PLRootPath(@"/System/Library/PreferenceBundles") options:0];
 	#endif
 	if(sysRange.location != NSNotFound) {
-		newPath = [path stringByReplacingCharactersInRange:sysRange withString:jbroot(@"/Library/PreferenceBundles")];
+		#if SIMULATOR
+		newPath = [path stringByReplacingCharactersInRange:sysRange withString:@"/opt/simject/PreferenceBundles"];
+		#else
+		newPath = [path stringByReplacingCharactersInRange:sysRange withString:PLRootPath(@"/Library/PreferenceBundles")];
+		#endif
 	}
 	if(newPath && [[NSFileManager defaultManager] fileExistsAtPath:newPath]) {
 		path = newPath;
@@ -423,7 +427,7 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 			#if SIMULATOR
 			bundlePath = [NSString stringWithFormat:@"/opt/simject/PreferenceBundles/%@.bundle", bundleName];
 			#else
-			bundlePath = [NSString stringWithFormat:jbroot(@"/Library/PreferenceBundles/%@.bundle"), bundleName];
+			bundlePath = [NSString stringWithFormat:@"%@/%@.bundle", PLRootPath(@"/Library/PreferenceBundles"), bundleName];
 			#endif
 
 		// Third Try (/Library failed)
@@ -432,7 +436,7 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 			#if SIMULATOR
 			bundlePath = [NSString stringWithFormat:@"/opt/simject/PreferenceBundles/%@.bundle", bundleName];
 			#else
-			bundlePath = [NSString stringWithFormat:jbroot(@"/System/Library/PreferenceBundles/%@.bundle"), bundleName];
+			bundlePath = [NSString stringWithFormat:@"%@/%@.bundle", PLRootPath(@"/System/Library/PreferenceBundles"), bundleName];
 			#endif
 
 		// Really? (/System/Library failed...)
